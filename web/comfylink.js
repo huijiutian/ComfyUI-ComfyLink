@@ -677,6 +677,15 @@ function buildPanel(root) {
         lines.push(`✗ ${nameFromPath(e.path)} — ${e.error}`);
       }
       for (const w of warnings || []) {
+        if (w.incomplete) {
+          // Health check verdict (sync.js checkWorkflowHealth): converted and
+          // uploaded, but some node lost a required input — typically a muted/
+          // bypassed branch. The remote run would fail, so say it here first.
+          lines.push(
+            `⚠ ${nameFromPath(w.path)} — may be incomplete: missing required inputs`
+          );
+          continue;
+        }
         lines.push(
           `⚠ ${nameFromPath(w.path)} — uploaded without: ${w.dropped.join(", ")}` +
             ` (not installed here)`
