@@ -39,7 +39,7 @@ class TestSignPutWorkflow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(method, "POST")
             self.assertEqual(path, "/v1/backends/workflows/sign-put")
             self.assertEqual(
-                body, {"backend_id": "b1", "artifact": "blob", "workflow_id": "wf9"}
+                body, {"backend_id": "b1", "artifact": "blob", "workflow_id": "wf9", "content_encoding": "gzip"}
             )
             return {"key": "k", "url": "https://r2.example.com/u"}
 
@@ -54,7 +54,7 @@ class TestSignPutWorkflow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(method, "POST")
             self.assertEqual(path, "/v1/backends/workflows/sign-put")
             # No workflow_id key for the manifest artifact.
-            self.assertEqual(body, {"backend_id": "b1", "artifact": "manifest"})
+            self.assertEqual(body, {"backend_id": "b1", "artifact": "manifest", "content_encoding": "gzip"})
             self.assertNotIn("workflow_id", body)
             return {"key": "mk", "url": "https://r2.example.com/m"}
 

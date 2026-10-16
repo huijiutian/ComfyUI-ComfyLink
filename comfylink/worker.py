@@ -52,6 +52,7 @@ from .relay import (
     _sleep_or_stop,
 )
 from .status import STATUS
+from .sharing import refresh_shared_catalog, validate_shared_prompt
 
 HEARTBEAT_INTERVAL = 25  # seconds
 IDLE_RECHECK = 2  # seconds between "am I paired yet?" checks while unpaired
@@ -292,8 +293,27 @@ class Worker:
         # it goes out with wait=True, the SAME request is what learns about a
         # cancel (the relay holds it until one arrives). Cancelled in finally —
         # the task is bounded to this job's lifetime and never leaks.
-        hb = asyncio.create_task(self._job_heartbeat(job_id, canceled))
+        hb = asyncio.create_task(self._job_heartbeat(job_id, canceled, shared=bool(job.get("share_id"))))
         try:
+            if job.get("share_id"):
+                # The global plugin worker lock and ComfyUI's native FIFO queue
+                # remain the execution authority. Never submit with front=True.
+                while True:
+                    if canceled.is_set():
+                        raise JobCanceled()
+                    queue = await self.comfy.queue()
+                    if not queue.get("queue_running") and not queue.get("queue_pending"):
+                        break
+                    await asyncio.sleep(1)
+                try:
+                    await refresh_shared_catalog(self.relay, job.get("backend_id", ""))
+                    validate_shared_prompt(job, await self.comfy.object_info())
+                except ValueError:
+                    raise JobFailed("Shared workflow changed. Ask the owner to sync workflows.",
+                                    error_code="shared_workflow_changed") from None
+                if canceled.is_set():
+                    raise JobCanceled()
+                await self.relay.start_shared_job(job_id)
             prompt = dict(job.get("api_prompt") or {})
             inputs = job.get("inputs") or []
             await self._stage_inputs(prompt, inputs)
@@ -346,7 +366,7 @@ class Worker:
             except asyncio.CancelledError:
                 pass
 
-    async def _job_heartbeat(self, job_id: str, canceled: asyncio.Event) -> None:
+    async def _job_heartbeat(self, job_id: str, canceled: asyncio.Event, *, shared: bool = False) -> None:
         """The running job's single relay channel: keep-alive AND cancel pickup.
 
         Each beat is progress(wait=True) with a fixed (0, 0) "running" payload —
@@ -375,6 +395,9 @@ class Worker:
             try:
                 r = await self.relay.progress(job_id, "running", 0, 0, wait=True)
             except Exception as e:  # noqa: BLE001 - keep beating; result path reports real errors
+                if shared and getattr(e, "status", 0) in (401, 403, 404):
+                    canceled.set()
+                    return
                 log.debug("job %s heartbeat error: %s", job_id, e)
                 await asyncio.sleep(JOB_HEARTBEAT_RETRY)
                 continue
@@ -1199,8 +1222,9 @@ def object_info_hash(oi: dict) -> str:
     nodes rebuild their input ``default`` on every /object_info call, which used
     to make every snapshot look different (see _VOLATILE_INPUT_OPTS).
     """
+    # Storage-format salt forces one refresh of legacy uncompressed snapshots.
     return hashlib.md5(
-        json.dumps(_stable_view(oi), sort_keys=True,
+        b"metadata-gzip-v1\0" + json.dumps(_stable_view(oi), sort_keys=True,
                    separators=(",", ":")).encode()
     ).hexdigest()
 

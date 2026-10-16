@@ -1184,7 +1184,7 @@ class TestRelayLoraEndpoint(unittest.IsolatedAsyncioTestCase):
         async def fake_json(method, path, body, **kw):
             self.assertEqual(method, "POST")
             self.assertEqual(path, "/v1/backends/loras/sign-put")
-            self.assertEqual(body, {"backend_id": "b7"})
+            self.assertEqual(body, {"backend_id": "b7", "content_encoding": "gzip"})
             return {"key": "k", "url": "https://r2.example.com/u"}
 
         relay._json = fake_json

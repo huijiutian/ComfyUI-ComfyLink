@@ -7,19 +7,19 @@
     "remind": "(plugin only) whether the App shows its soft 'plugin update available' reminder. Default off — flip to true by hand only when there is a substantive plugin change worth nudging users about. Keep 'latest' at the real newest version regardless; 'min' (the hard block) is never affected by this switch"
   },
   "plugin": {
-    "latest": "0.2.5",
+    "latest": "0.2.6",
     "min": "0.0.0",
     "url": "https://github.com/huijiutian/ComfyUI-ComfyLink",
     "remind": true
   },
   "app": {
     "ios": {
-      "latest": "1.0.12",
+      "latest": "1.0.16",
       "min": "0.0.0",
       "url": "https://apps.apple.com/app/id6783214394"
     },
     "android": {
-      "latest": "1.0.12",
+      "latest": "1.0.16",
       "min": "0.0.0",
       "url": "https://play.google.com/store/apps/details?id=com.huijiutian.comfylink"
     }

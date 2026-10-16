@@ -83,7 +83,7 @@ class TestUploadObjectInfo(unittest.IsolatedAsyncioTestCase):
         async def fake_json(method, path, body, **kw):
             self.assertEqual(method, "POST")
             self.assertEqual(path, "/v1/backends/object-info/sign")
-            self.assertEqual(body, {"backend_id": "b9"})
+            self.assertEqual(body, {"backend_id": "b9", "content_encoding": "gzip"})
             return {"key": "k", "url": "https://r2.example.com/u"}
 
         relay._json = fake_json

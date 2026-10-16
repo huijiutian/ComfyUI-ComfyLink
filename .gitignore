@@ -1,6 +1,7 @@
 # local config & state (contain credentials / tokens)
 comfylink.json
 comfylink_state*.json
+shared_workflows/
 *.local
 
 # python

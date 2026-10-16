@@ -505,8 +505,9 @@ def manifest_hash(manifest: dict) -> str:
         "loras": manifest.get("loras") or [],
         "checkpoints": manifest.get("checkpoints") or [],
     }
+    # Storage-format salt forces one refresh of legacy uncompressed snapshots.
     return hashlib.md5(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        b"metadata-gzip-v1\0" + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
 
 

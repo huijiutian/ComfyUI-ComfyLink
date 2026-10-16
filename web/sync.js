@@ -143,7 +143,7 @@ function uploadedIndex(manifest) {
 // Bumped whenever this file's behaviour changes. Printed with the diagnostics
 // so a stale copy still held by an open tab is obvious at a glance — otherwise
 // "it didn't work" and "you're running the old file" look identical.
-const SYNC_BUILD = "2026-08-18c";
+const SYNC_BUILD = "2026-08-29a";
 
 // ---- conversion ----------------------------------------------------------
 
@@ -240,7 +240,9 @@ export async function convertUiToApi(ui, diag) {
 //
 // ⚠️ It is NOT free: if a dropped node sat in the middle of the graph, its
 // downstream loses an input and the render may fail server-side. That is why
-// the caller reports every drop instead of doing it silently.
+// the caller reports every drop instead of doing it silently — and why
+// checkWorkflowHealth (below) runs AFTER this, so the holes this cleanup
+// creates show up as `missing input` issues in the manifest.
 export function dropUnusableNodes(output, ui) {
   const dropped = [];
   const typeById = new Map(
@@ -266,6 +268,121 @@ export function dropUnusableNodes(output, ui) {
     }
   }
   return dropped;
+}
+
+// ---- health check --------------------------------------------------------
+//
+// WHY: a workflow with muted/bypassed branches converts WITHOUT error, but the
+// bypassed links come out as nodes missing required inputs. The blob uploads
+// fine, the App imports it fine — and the remote run dies with ComfyUI's 400
+// `required_input_missing` (the single largest live failure subclass). Same
+// story for dropUnusableNodes' own link cleanup: it deletes inputs pointing at
+// removed nodes, which can leave a downstream node short of a required input.
+// So we inspect the converted prompt against this ComfyUI's node definitions
+// at sync time and stamp the verdict into the manifest, so the App can warn
+// BEFORE the user burns a remote run.
+//
+// This is an ENHANCEMENT, never a gate: if node definitions can't be fetched
+// the check is skipped and the manifest simply carries no `health` field.
+
+// Caps on the issue list. Mirrors the Python side's bounds for user-facing
+// diagnostic lists (jobs.py _MAX_LISTED / _MAX_ITEM_CHARS): at most
+// HEALTH_MAX_ISSUES entries spelled out, each clamped to
+// HEALTH_MAX_ISSUE_CHARS chars, the overflow folded into one "(+N more)"
+// marker entry. The manifest ends up in R2 and on a phone, so everything that
+// leaves here is bounded.
+const HEALTH_MAX_ISSUES = 5;
+const HEALTH_MAX_ISSUE_CHARS = 120;
+
+// Fetch this ComfyUI's node definitions, ONCE per upload run:
+//   { "<ClassName>": { input: { required: {name: [...]}, optional: {...} } } }
+// Primary = the frontend api client's getNodeDefs() (probed with typeof — it
+// exists on current frontends but is not a contract). Fallback = same-origin
+// GET /object_info, the endpoint getNodeDefs wraps (same-origin fetch is
+// already how this file talks to /comfylink/*). Returns null when neither
+// yields a non-empty object — the caller must then SKIP the health check.
+async function fetchNodeDefs() {
+  const a = getApi();
+  if (a && typeof a.getNodeDefs === "function") {
+    try {
+      const defs = await a.getNodeDefs();
+      if (defs && typeof defs === "object" && Object.keys(defs).length) {
+        return defs;
+      }
+    } catch (e) {
+      console.warn("[ComfyLink] getNodeDefs failed; trying /object_info", e);
+    }
+  }
+  try {
+    const r = await fetch("/object_info");
+    if (r && r.ok) {
+      const defs = await r.json();
+      if (defs && typeof defs === "object" && Object.keys(defs).length) {
+        return defs;
+      }
+    }
+  } catch (e) {
+    console.warn("[ComfyLink] /object_info failed; health check skipped", e);
+  }
+  return null;
+}
+
+// Health-check ONE converted workflow. PURE: no DOM, no network — testable
+// with plain objects.
+//   output:       the API prompt { "<nodeId>": {class_type, inputs} }, AFTER
+//                 dropUnusableNodes. ⚠️ Order matters: dropUnusableNodes' link
+//                 cleanup deletes inputs too, so running this before it would
+//                 miss exactly the holes it creates.
+//   nodeDefs:     node definitions from fetchNodeDefs() (non-null).
+//   droppedTypes: node type names dropUnusableNodes removed from THIS
+//                 workflow (they're gone from `output`, so they must be
+//                 reported from the side channel).
+// -> { health: "ok" | "incomplete", issues: [string] }
+// Issue order: dropped types first, then per-node findings — so when the list
+// overflows, the visible entries are the ones the user can act on by
+// installing something.
+export function checkWorkflowHealth(output, nodeDefs, droppedTypes) {
+  const issues = [];
+  let overflow = 0;
+  const push = (msg) => {
+    if (issues.length < HEALTH_MAX_ISSUES) {
+      issues.push(msg.slice(0, HEALTH_MAX_ISSUE_CHARS));
+    } else {
+      overflow += 1;
+    }
+  };
+
+  const dropped = Array.isArray(droppedTypes) ? droppedTypes : [];
+  for (const type of dropped) push(`not installed: ${type}`);
+  const droppedSet = new Set(dropped);
+
+  for (const node of Object.values(output || {})) {
+    if (!node || !node.class_type) continue;
+    const def = nodeDefs[node.class_type];
+    if (!def) {
+      // Registered enough to convert with a class_type, yet absent from the
+      // definitions we fetched (and not already reported as dropped) — the
+      // server side won't know it either.
+      if (!droppedSet.has(node.class_type)) {
+        push(`unknown node type: ${node.class_type}`);
+      }
+      continue;
+    }
+    // Required-input keys the definition demands minus the keys the converted
+    // node actually carries. Widget values are serialized into `inputs` by
+    // graphToPrompt, so a required key can only be absent when a link was
+    // muted/bypassed away or cleaned up after a drop.
+    const required = (def.input && def.input.required) || {};
+    const have = (node && node.inputs) || {};
+    for (const name of Object.keys(required)) {
+      if (!(name in have)) {
+        push(`${node.class_type}: missing input '${name}'`);
+      }
+    }
+  }
+
+  if (overflow > 0) issues.push(`(+${overflow} more)`);
+  return { health: issues.length ? "incomplete" : "ok", issues };
 }
 
 // ---- capability / pairing / transport ------------------------------------
@@ -385,7 +502,11 @@ export async function listWorkflows(backendIds) {
 // Upload exactly the selected workflows to a SET of accounts.
 //   paths: string[] of workflow-relative paths (from listWorkflows()).
 //   backendIds: the checked accounts (backend_id[]) this catalog is pushed to.
-//   -> { uploaded, errors: [{ path, error }], accounts: string[] }
+//   -> { uploaded, errors: [{ path, error }], warnings, accounts: string[] }
+// `warnings` entries come in two shapes the panel renders differently:
+//   { path, dropped: [type] }  — uploaded, but unusable nodes were removed;
+//   { path, incomplete: true } — uploaded, but the health check found nodes
+//                                missing required inputs (mute/bypass holes).
 // For each selected path we read its saved UI graph and convert it on the spot
 // ONCE; the resulting blobs + manifest are POSTed a single time and the plugin
 // fans them out to every target account. Conversion/read failures are recorded
@@ -421,6 +542,15 @@ export async function uploadSelected(paths, backendIds) {
     );
   }
   const a = getApi();
+
+  // Node definitions for the health check, fetched ONCE per upload run.
+  // null → the check is skipped for every workflow in this batch and the
+  // manifest entries carry no `health` field. The check is an enhancement,
+  // never a gate — a failure to fetch definitions must not block the sync.
+  const nodeDefs = await fetchNodeDefs();
+  if (!nodeDefs) {
+    console.warn("[ComfyLink] node definitions unavailable; health check skipped");
+  }
 
   // Current fingerprints for every workflow on disk (so each manifest entry
   // carries the up-to-date <size>:<modified>).
@@ -469,16 +599,36 @@ export async function uploadSelected(paths, backendIds) {
       // will reject wholesale. See dropUnusableNodes.
       const dropped = dropUnusableNodes(output, ui);
       if (dropped.length) warnings.push({ path, dropped });
+      // Health check — MUST run after dropUnusableNodes (its link cleanup also
+      // removes inputs; checking earlier would miss those holes). Skipped
+      // entirely (health stays null) when node definitions were unavailable.
+      const health = nodeDefs
+        ? checkWorkflowHealth(output, nodeDefs, dropped)
+        : null;
+      if (health && health.health === "incomplete") {
+        // Panel line. The dropped-nodes warning above already covers "not
+        // installed" issues, so only add this one when the check found holes
+        // the drop report doesn't explain (missing required inputs / unknown
+        // types on surviving nodes). With 5+ drops the fold can hide such a
+        // hole from this visible-issues test — acceptable: that workflow
+        // already carries a loud dropped-nodes line, and the manifest still
+        // has the full verdict.
+        const beyondDrops = health.issues.some(
+          (s) => s.includes(": missing input '") || s.startsWith("unknown node type:")
+        );
+        if (beyondDrops) warnings.push({ path, incomplete: true });
+      }
       blobs[id] = output;
       const nodes = Object.values(output);
       diag.status = "ready";
       diag.dropped = dropped.join(", ");
       diag.nodes = nodes.length;
+      if (health) diag.health = health.health;
       // A node whose type is not registered in this ComfyUI converts WITHOUT
       // throwing, but comes out with no class_type — the blob uploads "fine"
       // and only breaks later, in the app. Counting them here is the whole
       // point of this table.
-      workflows.push({
+      const entry = {
         id,
         path,
         name,
@@ -486,7 +636,16 @@ export async function uploadSelected(paths, backendIds) {
         status: "ready",
         node_count: Object.keys(output).length,
         uploaded_at: now,
-      });
+      };
+      // `health`/`issues` are additive manifest fields: present only when the
+      // check actually ran; `issues` only when non-empty. ⛔ They must NEVER
+      // touch `status` — the App's isReady (`status == 'ready'`) and
+      // uploadedIndex() above both key off its two-value domain.
+      if (health) {
+        entry.health = health.health;
+        if (health.issues.length) entry.issues = health.issues;
+      }
+      workflows.push(entry);
     } catch (e) {
       const error = String((e && e.message) || e);
       diag.status = "error";

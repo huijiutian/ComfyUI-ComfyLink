@@ -21,6 +21,7 @@ from .jobs import webp_capability
 from .log import log
 from .relay import RelayClient, redeem_pair_code
 from .status import STATUS
+from .sharing import save_catalog
 from .version import __commit__, __version__
 from .version_check import get_update_info
 
@@ -33,6 +34,7 @@ async def _do_sync(relay, manifest: dict, blobs: dict, backend_id: str) -> int:
         await relay.put_object(url, json.dumps(blob).encode(), "application/json")
     _key, url = await relay.sign_put_workflow(backend_id, "manifest")
     await relay.put_object(url, json.dumps(manifest).encode(), "application/json")
+    save_catalog(backend_id, manifest, blobs)
     return len(blobs)
 
 

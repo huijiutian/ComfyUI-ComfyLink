@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import ipaddress
 import json
 import logging
 import os
 import socket
+import zlib
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 
@@ -378,7 +380,7 @@ class RelayClient:
         Returns (key, url). The relay returns 503 if R2 isn't configured.
         """
         d = await self._json("POST", "/v1/backends/object-info/sign",
-                             {"backend_id": backend_id})
+                             {"backend_id": backend_id, "content_encoding": "gzip"})
         return d["key"], d["url"]
 
     async def upload_object_info(self, backend_id: str, object_info: dict) -> None:
@@ -400,7 +402,7 @@ class RelayClient:
         as "this relay can't take an inventory yet" and moves on.
         """
         d = await self._json("POST", "/v1/backends/loras/sign-put",
-                             {"backend_id": backend_id})
+                             {"backend_id": backend_id, "content_encoding": "gzip"})
         return d["key"], d["url"]
 
     async def upload_loras(self, backend_id: str, manifest: dict) -> None:
@@ -416,6 +418,16 @@ class RelayClient:
         data = json.dumps(manifest).encode()
         await self.put_object(url, data, "application/json", retry=False)
 
+    async def shared_workflow_url(self, backend_id: str, workflow_id: str = "") -> str:
+        path = f"/v1/backends/{backend_id}/shared-workflows"
+        if workflow_id:
+            path += "/" + workflow_id
+        result = await self._json("GET", path, {})
+        return result["url"]
+
+    async def start_shared_job(self, job_id: str) -> None:
+        await self._json("POST", f"/v1/jobs/{job_id}/shared-start", {})
+
     async def sign_put_workflow(self, backend_id: str, artifact: str,
                                 workflow_id: Optional[str] = None) -> tuple[str, str]:
         """Request a presigned PUT URL for a workflow manifest or blob.
@@ -423,7 +435,8 @@ class RelayClient:
         artifact is "manifest" or "blob"; blob requires workflow_id. Returns
         (key, url). The relay returns 503 if R2 isn't configured.
         """
-        body: dict = {"backend_id": backend_id, "artifact": artifact}
+        body: dict = {"backend_id": backend_id, "artifact": artifact,
+                      "content_encoding": "gzip"}
         if workflow_id is not None:
             body["workflow_id"] = workflow_id
         d = await self._json("POST", "/v1/backends/workflows/sign-put", body)
@@ -674,9 +687,17 @@ class RelayClient:
         """
         _validate_url(url)  # SSRF guard: relay-supplied URL (permanent — outside retry).
 
+        headers = {"Content-Type": content_type}
+        # Only compress when the relay has SIGNED the encoding. Old relays ignore
+        # the optional request field and still receive ordinary JSON. Artifact
+        # images/videos never enter this path.
+        signed = parse_qs(urlsplit(url).query).get("X-Amz-SignedHeaders", [""])[0]
+        if content_type == "application/json" and "content-encoding" in signed.split(";"):
+            data = await asyncio.to_thread(gzip.compress, data, compresslevel=6, mtime=0)
+            headers["Content-Encoding"] = "gzip"
+
         async def _put():
-            async with self._session.put(url, data=data,
-                                         headers={"Content-Type": content_type}) as r:
+            async with self._session.put(url, data=data, headers=headers) as r:
                 if r.status >= 300:
                     # Carry the status so a transient R2 5xx is retried while a 4xx
                     # (expired/forbidden presign) fails fast.
@@ -691,18 +712,30 @@ class RelayClient:
 
     async def get_object(self, url: str, max_bytes: int = MAX_OBJECT_BYTES) -> bytes:
         _validate_url(url)  # SSRF guard: relay-supplied URL.
-        async with self._session.get(url) as r:
+        async with self._session.get(url, auto_decompress=False) as r:
             r.raise_for_status()
-            # Reject up front if the server advertises an oversized body...
             clen = r.content_length
             if clen is not None and clen > max_bytes:
                 raise RelayError(f"object too large: {clen} > {max_bytes} bytes")
-            # ...and enforce while streaming in case Content-Length lies/absent.
+            encoding = r.headers.get("Content-Encoding", "").lower()
+            if encoding not in ("", "identity", "gzip"):
+                raise RelayError("unsupported object encoding")
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
             buf = bytearray()
-            async for chunk in r.content.iter_chunked(_DOWNLOAD_CHUNK):
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise RelayError(f"object exceeded {max_bytes} bytes")
+            received = 0
+            try:
+                async for chunk in r.content.iter_chunked(_DOWNLOAD_CHUNK):
+                    received += len(chunk)
+                    if received > max_bytes:
+                        raise RelayError(f"object exceeded {max_bytes} bytes")
+                    data = decoder.decompress(chunk, max_bytes - len(buf) + 1) if decoder else chunk
+                    buf.extend(data)
+                    if len(buf) > max_bytes:
+                        raise RelayError(f"expanded object exceeded {max_bytes} bytes")
+                if decoder and (not decoder.eof or decoder.unused_data):
+                    raise RelayError("truncated or invalid gzip object")
+            except zlib.error as error:
+                raise RelayError("corrupt gzip object") from error
             return bytes(buf)
 
     async def _json(self, method: str, path: str, body: dict,

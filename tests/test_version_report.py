@@ -43,7 +43,7 @@ class TestVersionReporting(unittest.IsolatedAsyncioTestCase):
             "POST", "/v1/backends/register",
             {"backend_id": "b1", "name": "my-box",
              "version": __version__, "commit": __commit__,
-             "caps": ["models", "img2img"]},
+             "caps": ["models", "img2img", "shared_backend"]},
         )])
 
     async def test_heartbeat_sends_version_and_commit(self):
@@ -51,7 +51,7 @@ class TestVersionReporting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [(
             "POST", "/v1/backends/heartbeat",
             {"backend_id": "b1", "version": __version__, "commit": __commit__,
-             "caps": ["models", "img2img"],
+             "caps": ["models", "img2img", "shared_backend"],
              # ⭐ 2026-08-07 起心跳无条件携带本机 ComfyUI 现状(R-1.0.8-21):
              # -1/"" 是「不知道」哨兵 —— 无 ComfyUI 客户端的测试装配正落在哨兵上。
              "foreign_queue_depth": -1,
@@ -59,15 +59,15 @@ class TestVersionReporting(unittest.IsolatedAsyncioTestCase):
         )])
 
     async def test_register_declares_the_capabilities(self):
-        # ⭐ 钉住线上形状:字面量 ["models", "img2img"],**都不带版本号**。
+        # ⭐ 钉住线上形状:字面量 ["models", "img2img", "shared_backend"],**都不带版本号**。
         # 若有人把它改成 "models.v3" 之类(比如从 loras.MANIFEST_SCHEMA 派生),
         # 老 App 会一夜之间认不出这个能力 —— 这条用例就是拦那个改动的。
         await self.relay.register("b1", "my-box")
-        self.assertEqual(self.calls[0][2]["caps"], ["models", "img2img"])
+        self.assertEqual(self.calls[0][2]["caps"], ["models", "img2img", "shared_backend"])
 
     async def test_heartbeat_declares_the_capabilities(self):
         await self.relay.heartbeat("b1")
-        self.assertEqual(self.calls[0][2]["caps"], ["models", "img2img"])
+        self.assertEqual(self.calls[0][2]["caps"], ["models", "img2img", "shared_backend"])
 
     async def test_img2img_is_declared_unconditionally(self):
         # ⭐ R-1.0.11-16:App 靠这个名字决定放不放行「带参考图生成」。它必须

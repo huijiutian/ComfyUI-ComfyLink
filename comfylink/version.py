@@ -7,7 +7,7 @@ Registry reads pyproject; this constant feeds the runtime/panel).
 import subprocess
 from pathlib import Path
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 # CAPS —— 插件**自报的能力清单**,随 register 和每一拍心跳无条件上报(见
 # relay.RelayClient)。App 用它决定要不要放出对应的入口。
@@ -39,7 +39,7 @@ __version__ = "0.2.5"
 # ⚠️ 中继每拍**无条件覆盖**这个字段(空也写空),用户从新插件回退到老插件时能力要
 # 立刻消失。所以插件这边也必须**无条件发**,不能写成「满足什么条件才带上」——
 # 那会让能力在 App 里闪断。
-__caps__ = ["models", "img2img"]
+__caps__ = ["models", "img2img", "shared_backend"]
 
 
 def _detect_commit() -> str:
