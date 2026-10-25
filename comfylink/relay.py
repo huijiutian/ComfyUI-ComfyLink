@@ -326,6 +326,13 @@ class RelayClient:
     async def _headers(self) -> dict:
         return {"Authorization": f"Bearer {await self._auth.token()}"}
 
+    @property
+    def session(self) -> aiohttp.ClientSession:
+        """The underlying aiohttp session, for callers that must talk to a
+        NON-relay host with it (the model download in downloads.py).
+        Read-only: the session is owned by worker.serve."""
+        return self._session
+
     async def _deliver(self, what: str, thunk):
         """Run a delivery-critical call, retrying across a short relay/network
         outage. `thunk` is a zero-arg async factory (called fresh each attempt);
@@ -664,6 +671,90 @@ class RelayClient:
         await self._deliver(
             f"result[{job_id}]",
             lambda: self._json("POST", f"/v1/jobs/{job_id}/result", body),
+        )
+
+    # ── model downloads (model site → local ComfyUI; see downloads.py) ───────
+    #
+    # Three calls, mirroring the job trio (claim / progress / result) on purpose
+    # so the failure semantics are the ones the worker already knows:
+    #   * claim_download   plain GET, 204 ⇒ None. A 404 is "this relay has no such
+    #                      endpoint yet" and PROPAGATES as RelayError(404): the
+    #                      caller stops asking for the rest of the process.
+    #   * download_progress one JSON round-trip, no retry. The relay answers 409
+    #                      once the row is terminal; that also propagates — it is
+    #                      the signal to stop downloading AND stop reporting.
+    #   * download_result  delivery-critical like a job result: a finished
+    #                      multi-GB download must not lose its terminal state to a
+    #                      relay redeploy, and the write is idempotent server-side.
+
+    async def claim_download(self, backend_id: str) -> Optional[dict]:
+        """Claim one pending model download for this backend; None on 204."""
+        async with self._session.get(
+            self._base + "/v1/downloads/claim",
+            params={"backend_id": backend_id},
+            headers=await self._headers(),
+            timeout=DEFAULT_TIMEOUT,
+        ) as r:
+            if r.status == 204:
+                return None
+            await _check(r)
+            return await r.json()
+
+    async def download_progress(self, download_id: str, bytes_done: int,
+                                total: int) -> dict:
+        """Report download progress (doubles as its keep-alive). Returns
+        ``{"cancel": bool}``. ⛔ ints at the wire boundary, same lesson as the
+        heartbeat watermark: a float in a Go int64 field 400s the whole body."""
+        body = {"bytes": int(bytes_done), "total": int(total), "status": "running"}
+        return await self._json("POST", f"/v1/downloads/{download_id}/progress", body)
+
+    async def download_result(self, download_id: str, status: str, error: str = "",
+                              error_code: str = "", final_name: str = "",
+                              sha256: str = "") -> None:
+        body: dict = {"status": status, "error": error, "error_code": error_code,
+                      "final_name": final_name, "sha256": sha256}
+        await self._deliver(
+            f"download_result[{download_id}]",
+            lambda: self._json("POST", f"/v1/downloads/{download_id}/result", body),
+        )
+
+    # ── backend tasks (generic app → plugin mailbox; see tasks.py) ──────────
+    #
+    # The same two-call shape as the download mailbox, minus progress: a task
+    # is short (seconds, not minutes) and reports once.
+    #   * claim_task        plain GET, 204 ⇒ None. 404 ⇒ "this relay has no such
+    #                       endpoint yet" and PROPAGATES: the caller stops asking
+    #                       for the rest of the process (worker._task_loop).
+    #   * post_task_result  delivery-critical: the app is polling for exactly this
+    #                       row to turn terminal, and the relay's write is
+    #                       idempotent (anything but `claimed` answers 409).
+
+    async def claim_task(self, backend_id: str) -> Optional[dict]:
+        """Claim one pending backend task for this backend; None on 204.
+        A row is ``{id, backend_id, kind, payload}``."""
+        async with self._session.get(
+            self._base + "/v1/backend-tasks/claim",
+            params={"backend_id": backend_id},
+            headers=await self._headers(),
+            timeout=DEFAULT_TIMEOUT,
+        ) as r:
+            if r.status == 204:
+                return None
+            await _check(r)
+            return await r.json()
+
+    async def post_task_result(self, task_id: str, ok: bool, result: Optional[dict] = None,
+                               error: Optional[str] = None,
+                               error_code: Optional[str] = None) -> None:
+        """Report a task's one terminal state: ``{ok, result?, error?, error_code?}``.
+        ``result`` is sent only when there is one; the two error strings always
+        travel (empty when absent) so the relay never sees a null string."""
+        body: dict = {"ok": bool(ok), "error": error or "", "error_code": error_code or ""}
+        if result is not None:
+            body["result"] = result
+        await self._deliver(
+            f"task_result[{task_id}]",
+            lambda: self._json("POST", f"/v1/backend-tasks/{task_id}/result", body),
         )
 
     async def sign_upload(self, job_id: str, kind: str, filename: str, content_type: str) -> tuple[str, str]:

@@ -671,6 +671,90 @@ class TestSchema3ManifestEnvelope(unittest.TestCase):
         loras.manifest_hash({"schema": 1, "loras": []})
 
 
+class TestDownloadedModelsCarryOriginMeta(unittest.TestCase):
+    """A file with a ComfyLink sidecar beside it (downloaded into ComfyLink/,
+    or linked in place) reports its provenance under ``meta.origin`` —
+    source-agnostic. Additive: schema stays 3 and the entry key set is
+    unchanged."""
+
+    _SIDE = {"schema": 1, "source": "civitai", "source_ref": "22/33",
+             "name": "Example Model", "version": "v2", "type": "LORA",
+             "base_model": "Example Base", "trigger_words": ["examplestyle"],
+             "page_url": "https://civitai.example/models/11",
+             "file_name": "dl.safetensors", "sha256": "0" * 64, "size_bytes": 1,
+             "downloaded_at": "2026-01-01T00:00:00Z",
+             "extra": {"model_id": 11, "version_id": 22, "file_id": 33}}
+
+    def _lib(self, d, name="ComfyLink/dl.safetensors", sidecar=_SIDE):
+        p = os.path.join(d, *name.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        _write_safetensors(p, {"modelspec.trigger_phrase": "fire"})
+        if sidecar is not None:
+            with open(p + loras.SIDECAR_SUFFIX, "w") as f:
+                f.write(sidecar if isinstance(sidecar, str) else json.dumps(sidecar))
+        return {name: p}
+
+    def test_sidecar_suffix_carries_no_site_name(self):
+        self.assertEqual(loras.SIDECAR_SUFFIX, ".comfylink.json")
+
+    def test_sidecar_lands_in_meta_origin(self):
+        with tempfile.TemporaryDirectory() as d:
+            with _folder_paths(self._lib(d)):
+                manifest = loras.build_manifest()
+        e = manifest["loras"][0]
+        self.assertEqual(e["name"], "ComfyLink/dl.safetensors")
+        self.assertEqual(set(e), {"name", "size", "mtime", "meta"})
+        self.assertEqual(e["meta"]["modelspec.trigger_phrase"], "fire")
+        self.assertEqual(e["meta"]["origin"], {
+            "source": "civitai", "source_ref": "22/33", "name": "Example Model",
+            "version": "v2", "type": "LORA", "base_model": "Example Base",
+            "trigger_words": ["examplestyle"],
+            "page_url": "https://civitai.example/models/11"})
+        # Provenance only: the digest, file facts and site-private `extra`
+        # stay on disk; nothing is keyed by a site name.
+        for k in ("sha256", "size_bytes", "file_name", "downloaded_at", "extra"):
+            self.assertNotIn(k, e["meta"]["origin"])
+        self.assertNotIn("civitai", e["meta"])
+        self.assertEqual(manifest["schema"], 3)
+
+    def test_sidecar_is_read_for_any_file_not_only_comfylink_dir(self):
+        # A file the user LINKED (tasks.model_sidecar_write) sits wherever it
+        # already was — a subfolder, or the folder root — with the sidecar
+        # beside it. The inventory must surface that the same way.
+        for name in ("style/dl.safetensors", "dl.safetensors"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                with _folder_paths(self._lib(d, name=name)):
+                    manifest = loras.build_manifest()
+                e = manifest["loras"][0]
+                self.assertEqual(e["name"], name)
+                self.assertEqual(e["meta"]["origin"]["source"], "civitai")
+                self.assertEqual(e["meta"]["origin"]["name"], "Example Model")
+
+    def test_linked_sidecar_with_null_downloaded_at_is_read(self):
+        side = dict(self._SIDE, downloaded_at=None, linked_at="2026-01-02T00:00:00Z")
+        with tempfile.TemporaryDirectory() as d:
+            with _folder_paths(self._lib(d, name="old.safetensors", sidecar=side)):
+                manifest = loras.build_manifest()
+        origin = manifest["loras"][0]["meta"]["origin"]
+        self.assertEqual(origin["source_ref"], "22/33")
+        self.assertNotIn("linked_at", origin)
+
+    def test_corrupt_or_missing_sidecar_is_silent(self):
+        for sidecar in ("{not json", "[]", None):
+            with self.subTest(sidecar=sidecar), tempfile.TemporaryDirectory() as d:
+                with _folder_paths(self._lib(d, sidecar=sidecar)):
+                    manifest = loras.build_manifest()
+                self.assertEqual(len(manifest["loras"]), 1)
+                self.assertNotIn("origin", manifest["loras"][0]["meta"])
+
+    def test_oversized_sidecar_is_ignored(self):
+        big = json.dumps({"name": "x", "pad": "x" * (loras.MAX_SIDECAR_BYTES + 1)})
+        with tempfile.TemporaryDirectory() as d:
+            with _folder_paths(self._lib(d, sidecar=big)):
+                manifest = loras.build_manifest()
+        self.assertNotIn("origin", manifest["loras"][0]["meta"])
+
+
 class TestCheckpointFailuresDoNotCostTheLoras(unittest.TestCase):
     def test_missing_checkpoints_folder_is_not_fatal(self):
         class _LorasOnly:

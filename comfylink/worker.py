@@ -30,7 +30,7 @@ from uuid import uuid4
 
 import aiohttp
 
-from . import loras
+from . import downloads, loras, tasks
 from .auth import TokenAuth
 from .comfy import ComfyClient, PromptRejected
 from .config import RELAY_URL, STATE, detect_comfy_url
@@ -860,6 +860,14 @@ async def serve(stop: asyncio.Event | None = None) -> None:
     """
     comfy_url = detect_comfy_url()
     log.info("ComfyLink worker started (relay %s, comfy %s)", RELAY_URL, comfy_url)
+    # A previous process that died mid-download left `ComfyLink/*.part` files
+    # behind; they are never resumed (the relay's reaper already failed that
+    # row), so sweep them before anything else. Best-effort: a surprise here
+    # must not keep the worker from starting.
+    try:
+        await asyncio.to_thread(downloads.cleanup_parts)
+    except Exception as e:  # noqa: BLE001
+        log.warning("partial-download cleanup failed: %s", e)
     # One generation at a time on the single local GPU, shared fairly across all
     # paired accounts.
     job_lock = asyncio.Lock()
@@ -1537,10 +1545,12 @@ async def _heartbeat_loop(relay: RelayClient, pairing,
 
     The beat is also the plugin's only INBOUND channel while idle, so it is where
     we learn that the user asked the app to refresh something about this machine:
-    the model-inventory scan (_maybe_scan_models) and the object_info snapshot
-    (_maybe_refresh_object_info). Each is handed to a separate task and this loop
-    carries straight on — a scan can run for minutes and the beat must keep its
-    ~25s rhythm throughout, or the relay's reaper would take us for dead.
+    the model-inventory scan (_maybe_scan_models), the object_info snapshot
+    (_maybe_refresh_object_info), queued model downloads (_maybe_run_downloads)
+    and queued backend tasks (_maybe_run_tasks). Each is handed to a separate
+    task and this loop carries straight on — a scan can run for minutes and the
+    beat must keep its ~25s rhythm throughout, or the relay's reaper would take
+    us for dead.
 
     The beat also REPORTS this machine's ComfyUI state (how deep the user's OWN
     queue is + which checkpoint is loaded). ⛔ Those are read from _ComfyProbe's
@@ -1553,6 +1563,8 @@ async def _heartbeat_loop(relay: RelayClient, pairing,
     """
     scan: Optional[asyncio.Task] = None
     refresh: Optional[asyncio.Task] = None
+    dl: Optional[asyncio.Task] = None
+    bt: Optional[asyncio.Task] = None
     probe = _ComfyProbe(comfy)
     fails = 0  # CONSECUTIVE failed beats; see _note_heartbeat_failure
     try:
@@ -1604,6 +1616,8 @@ async def _heartbeat_loop(relay: RelayClient, pairing,
                 scan = _maybe_scan_models(relay, pairing, resp, scan)
                 refresh = _maybe_refresh_object_info(
                     relay, comfy, pairing, resp, refresh)
+                dl = _maybe_run_downloads(relay, pairing, resp, dl, comfy)
+                bt = _maybe_run_tasks(relay, pairing, resp, bt, comfy)
                 # ⚠️ cap 传 MAX_IDLE_BEAT,不是默认的 MAX_IDLE_SLEEP —— 后者是给
                 # claim 那一觉用的紧上限,套在心跳上会把中继调深的值静默夹回去。
                 beat_after = _idle_sleep_hint(hdrs, MAX_IDLE_BEAT) or HEARTBEAT_INTERVAL
@@ -1623,10 +1637,12 @@ async def _heartbeat_loop(relay: RelayClient, pairing,
             # 可打断的 sleep:退避态下这一觉可能有几分钟,关插件时不该干等它睡完。
             await _sleep_or_stop(beat_after, stop, wake=waker)
     finally:
-        # All three are this loop's children; when the pairing is torn down (unpair,
+        # All five are this loop's children; when the pairing is torn down (unpair,
         # reconnect, shutdown) they must go with it rather than linger holding the
-        # build lock and a relay client whose session is closing.
-        for child in (scan, refresh, probe.task):
+        # build lock and a relay client whose session is closing. (A download
+        # cancelled here removes its own .part; the relay's reaper fails the row —
+        # and a claimed backend task left without a result the same way.)
+        for child in (scan, refresh, dl, bt, probe.task):
             await _cancel_child(child)
 
 
@@ -1877,6 +1893,195 @@ async def _announce_object_info(relay: RelayClient, pairing) -> None:
     except Exception as e:  # noqa: BLE001 - the next regular beat carries it anyway
         log.debug("immediate beat after object_info upload failed "
                   "(the next regular beat will carry it): %s", e)
+
+
+# ── model downloads (same channel, same dispatch rules, different payload) ───
+#
+# The heartbeat body carries `downloads_pending`: how many rows the app queued
+# for this backend that nobody has claimed yet. Unlike the two refreshes above
+# it is a COUNT, not a watermark — a row is consumed by claiming it, so "is
+# there work" is answered by the relay each beat and there is nothing for the
+# plugin to remember. The dedupe is simply "is my download task still running".
+#
+# ⛔ Not under job_lock: a download is network + disk and may run alongside a
+# generation. One at a time per PROCESS (downloads.LOCK), shared by every
+# pairing's loop, so two accounts on one machine queue rather than contend.
+DOWNLOADS_PENDING_KEY = "downloads_pending"
+
+# Set once a claim answered 404: this relay has no download endpoints. It
+# cannot grow them without a redeploy, and a redeploy restarts nothing on our
+# side — but asking again every beat would be pure noise, so it is per process.
+_downloads_unsupported = False
+
+
+def _downloads_pending(resp) -> int:
+    """``downloads_pending`` from a heartbeat body; 0 for anything unusable."""
+    return _pending_count(resp, DOWNLOADS_PENDING_KEY)
+
+
+def _pending_count(resp, key: str) -> int:
+    """A "rows waiting" count out of a heartbeat body; 0 for anything unusable.
+
+    An older relay has no such field ⇒ 0 ⇒ nothing ever happens. Same junk
+    tolerance as _requested_at: null / string / bool / negative all read as 0.
+    """
+    try:
+        v = resp.get(key)
+    except AttributeError:
+        return 0
+    if isinstance(v, bool):
+        return 0
+    try:
+        n = int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _maybe_run_downloads(relay: RelayClient, pairing, resp: dict,
+                         current: Optional[asyncio.Task],
+                         comfy: Optional[ComfyClient] = None) -> Optional[asyncio.Task]:
+    """Start the download loop iff the relay says rows are waiting and none runs.
+
+    ⚠️ SYNCHRONOUS AND INSTANT BY CONSTRUCTION, like _maybe_scan_models: it
+    runs inside the heartbeat loop, reads one number and at most hands a
+    coroutine to the event loop. Returns the task to track.
+    """
+    if _downloads_unsupported:
+        return current
+    if _downloads_pending(resp) <= 0:
+        return current
+    if current is not None and not current.done():
+        return current                      # the running loop will re-claim
+    log.info("relay has model downloads pending for backend %s", pairing.backend_id)
+    return asyncio.create_task(_download_loop(relay, pairing, comfy))
+
+
+async def _download_loop(relay: RelayClient, pairing,
+                         comfy: Optional[ComfyClient] = None) -> None:
+    """claim → download → claim … until the relay has nothing left (204).
+
+    Holds downloads.LOCK around the claim as well as the transfer, so a row is
+    only ever claimed by the loop that is about to work on it — a claimed row
+    sitting behind another pairing's transfer would look stalled to the relay.
+    Never raises: every claim failure ends the loop (the next beat with a
+    positive count starts a new one), and run_download reports its own errors.
+    """
+    global _downloads_unsupported
+    bid = pairing.backend_id
+    while True:
+        async with downloads.LOCK:
+            try:
+                job = await relay.claim_download(bid)
+            except RelayError as e:
+                if e.status == 404:
+                    _downloads_unsupported = True
+                    log.warning("relay has no model download endpoint (404) — "
+                                "downloads disabled until the plugin restarts")
+                else:
+                    log.warning("download claim failed for backend %s: %s", bid, e)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - next beat retries
+                log.warning("download claim failed for backend %s: %s", bid, e)
+                return
+            if not job:
+                return
+            status = await downloads.run_download(relay, relay.session, job)
+        if status == "done":
+            await _after_download(relay, comfy, pairing)
+
+
+async def _after_download(relay: RelayClient, comfy: Optional[ComfyClient],
+                          pairing) -> None:
+    """A new file (or a new sidecar) is on disk: re-capture /object_info and
+    re-scan the inventory NOW, bypassing the watermarks (``time.time()`` as the
+    request stamp), so the app sees the model without the user pressing refresh
+    twice. Both callees never raise. Shared with the task loop: a successful
+    ``model_sidecar_write`` must surface ``meta.origin`` the same way."""
+    now = time.time()
+    if comfy is not None:
+        await _refresh_object_info(relay, comfy, pairing, now)
+    await _scan_and_report(relay, pairing, now)
+
+
+# ── backend tasks (same channel, same dispatch rules, generic payload) ───────
+#
+# The heartbeat body carries `tasks_pending`: how many backend-task rows the app
+# queued for this backend that nobody has claimed yet. Same COUNT semantics as
+# `downloads_pending` (consumed by claiming; nothing to remember here), same
+# dedupe ("is my task loop still running"), same per-process 404 latch. What a
+# task IS lives in tasks.py — this loop only claims, dispatches and re-scans.
+#
+# ⛔ Not under job_lock: a task is a bounded bit of disk I/O (hash a file, write
+# a sidecar) that has nothing to do with the GPU. One at a time per PROCESS
+# (tasks.LOCK), shared by every pairing's loop.
+TASKS_PENDING_KEY = "tasks_pending"
+
+# Set once a claim answered 404: this relay has no backend-task endpoints. Per
+# process, for the same reason as _downloads_unsupported.
+_tasks_unsupported = False
+
+
+def _tasks_pending(resp) -> int:
+    """``tasks_pending`` from a heartbeat body; 0 for anything unusable."""
+    return _pending_count(resp, TASKS_PENDING_KEY)
+
+
+def _maybe_run_tasks(relay: RelayClient, pairing, resp: dict,
+                     current: Optional[asyncio.Task],
+                     comfy: Optional[ComfyClient] = None) -> Optional[asyncio.Task]:
+    """Start the task loop iff the relay says rows are waiting and none runs.
+
+    ⚠️ SYNCHRONOUS AND INSTANT BY CONSTRUCTION, like _maybe_run_downloads: it
+    runs inside the heartbeat loop, reads one number and at most hands a
+    coroutine to the event loop. Returns the task to track.
+    """
+    if _tasks_unsupported:
+        return current
+    if _tasks_pending(resp) <= 0:
+        return current
+    if current is not None and not current.done():
+        return current                      # the running loop will re-claim
+    log.info("relay has backend tasks pending for backend %s", pairing.backend_id)
+    return asyncio.create_task(_task_loop(relay, pairing, comfy))
+
+
+async def _task_loop(relay: RelayClient, pairing,
+                     comfy: Optional[ComfyClient] = None) -> None:
+    """claim → run → claim … until the relay has nothing left (204).
+
+    Holds tasks.LOCK around the claim as well as the work, so a row is only
+    ever claimed by the loop that is about to run it. Never raises: every claim
+    failure ends the loop (the next beat with a positive count starts a new
+    one), and tasks.run_task reports its own outcome — success OR failure — to
+    the relay and never lets a handler's exception out.
+    """
+    global _tasks_unsupported
+    bid = pairing.backend_id
+    while True:
+        async with tasks.LOCK:
+            try:
+                row = await relay.claim_task(bid)
+            except RelayError as e:
+                if e.status == 404:
+                    _tasks_unsupported = True
+                    log.warning("relay has no backend task endpoint (404) — "
+                                "backend tasks disabled until the plugin restarts")
+                else:
+                    log.warning("task claim failed for backend %s: %s", bid, e)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - next beat retries
+                log.warning("task claim failed for backend %s: %s", bid, e)
+                return
+            if not row:
+                return
+            done_kind = await tasks.run_task(relay, row)
+        if done_kind in tasks.CHANGES_MODELS:
+            await _after_download(relay, comfy, pairing)
 
 
 async def _claim_loop(relay: RelayClient, worker: Worker, pairing,

@@ -103,6 +103,36 @@ MAX_TAG_LEN = 64
 # reported (name/size/mtime are all real), it just carries ``meta = {}``.
 _SAFETENSORS_EXT = (".safetensors", ".sft")
 
+# ── files with a ComfyLink sidecar (see downloads.py / tasks.py) ─────────────
+#
+# A ComfyLink sidecar ``<file>.comfylink.json`` next to a model says which
+# model the file is and where it came from. It gets there two ways:
+#   * the download pipeline fetched the file (from whatever ``source``) into
+#     ``<models root>/ComfyLink/<file>`` and wrote the sidecar beside it;
+#   * the user LINKED a file that was already on disk (anywhere under the
+#     folder — tasks.py ``model_sidecar_write``), so the sidecar can sit next
+#     to any enumerated name, not only under ``ComfyLink/``.
+# The sidecar is OURS (we wrote it), so reading it back is not "reading a
+# model file" — it is a few hundred bytes of JSON — and it is the only way the
+# app can show "this is model X, version Y from site S" for a file whose
+# safetensors header says nothing of the sort. ⭐ The inventory therefore looks
+# for a sidecar beside EVERY file (one ``isfile`` per entry; the read itself is
+# bounded by ``MAX_SIDECAR_BYTES``), never only under ``ComfyLink/``.
+# ComfyUI never lists the sidecar as a model (``filter_files_extensions`` keeps
+# ``.json`` out of ``get_filename_list``), so it cannot leak into a workflow.
+DOWNLOAD_SUBDIR = "ComfyLink"
+SIDECAR_SUFFIX = ".comfylink.json"
+MAX_SIDECAR_BYTES = 64 * 1024
+
+# What a manifest entry carries out of a sidecar, under ``meta["origin"]``: the
+# generic provenance fields only — the sidecar's ``extra`` (site-private
+# fields) stays on disk. An allowlist like every other meta extraction here:
+# the sidecar is written by us today, but a user can edit or replace it, and
+# the manifest must stay small.
+_ORIGIN_MANIFEST_KEYS = ("source", "source_ref", "name", "version", "type",
+                         "base_model", "trigger_words", "page_url")
+_ORIGIN_MAX_WORDS = 20
+
 # Keys lifted out of the safetensors ``__metadata__`` blob, in priority order —
 # the trim below drops from the END, so the first entry is the best protected.
 #
@@ -402,6 +432,76 @@ def extract_checkpoint_meta(md: dict) -> dict:
     return _extract(md, _CKPT_META_KEYS)
 
 
+# ── ComfyLink sidecar ────────────────────────────────────────────────────────
+
+def is_downloaded_name(name: str) -> bool:
+    """True if ``name`` (as folder_paths enumerates it) sits under ComfyLink/,
+    i.e. the download pipeline put it there. ⚠️ NOT a sidecar gate any more —
+    the inventory reads a sidecar beside any file (see ``_build_entries``);
+    this only answers "did we download it".
+
+    Both separators: ComfyUI builds these names with ``os.path.relpath``, so a
+    Windows install enumerates ``ComfyLink\\x.safetensors``.
+    """
+    head = str(name or "").replace("\\", "/").split("/", 1)
+    return len(head) == 2 and head[0] == DOWNLOAD_SUBDIR
+
+
+def read_sidecar(path: str) -> Optional[dict]:
+    """Parse ``path`` (a ``*.comfylink.json``) into a dict; None for anything off.
+
+    Bounded (``MAX_SIDECAR_BYTES``) and silent: a missing, oversized, corrupt or
+    non-object sidecar simply means "no provenance for this file".
+    """
+    try:
+        if os.path.getsize(path) > MAX_SIDECAR_BYTES:
+            return None
+        with open(path, "rb") as f:
+            data = json.loads(f.read(MAX_SIDECAR_BYTES).decode("utf-8"))
+    except Exception as e:  # noqa: BLE001 - absent / unreadable / not JSON
+        log.debug("model inventory: no usable sidecar at %s: %s", path, e)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def origin_manifest_meta(sidecar: dict) -> dict:
+    """The ``meta["origin"]`` block: allowlisted, bounded, never raises.
+
+    Shape: ``{source, source_ref, name, version, type, base_model,
+    trigger_words[], page_url}`` — each present only when the sidecar has a
+    usable value. Strings are stripped and truncated; ``trigger_words`` is at
+    most ``_ORIGIN_MAX_WORDS`` strings; ``page_url`` must be https. Containers
+    and booleans in a string slot are dropped, not stringified. ``extra``,
+    ``sha256``, ``file_name`` and the rest never leave the disk.
+    """
+    out: dict = {}
+    for k in _ORIGIN_MANIFEST_KEYS:
+        v = sidecar.get(k) if isinstance(sidecar, dict) else None
+        if v is None or v == "" or v == []:
+            continue
+        if k == "trigger_words":
+            if not isinstance(v, (list, tuple)):
+                continue
+            words: list[str] = []
+            for w in v:
+                if len(words) >= _ORIGIN_MAX_WORDS:
+                    break
+                if isinstance(w, str) and w.strip():
+                    words.append(w.strip()[:MAX_TAG_LEN])
+            if words:
+                out[k] = words
+        elif isinstance(v, (bool, dict, list, tuple)):
+            continue
+        else:
+            s = str(v).strip()[:META_VALUE_MAX]
+            if not s:
+                continue
+            if k == "page_url" and not s.lower().startswith("https://"):
+                continue
+            out[k] = s
+    return out
+
+
 # ── manifest ─────────────────────────────────────────────────────────────────
 
 def _build_entries(folder: str,
@@ -414,8 +514,9 @@ def _build_entries(folder: str,
     mechanical guarantee that the two can never drift apart again, which is what
     schema 3 is for.
 
-    Per file: ``os.stat`` (size + mtime), and for a safetensors file the two
-    bounded header reads. Nothing else. No file's content is read.
+    Per file: ``os.stat`` (size + mtime), for a safetensors file the two
+    bounded header reads, and one ``isfile`` for a ComfyLink sidecar (read,
+    bounded, only when present). Nothing else. No model's content is read.
     """
     entries: list[dict] = []
     names = list_model_names(folder)
@@ -433,6 +534,16 @@ def _build_entries(folder: str,
         meta: dict = {}
         if path.lower().endswith(_SAFETENSORS_EXT):
             meta = extract(read_safetensors_metadata(path))
+        sidecar_path = path + SIDECAR_SUFFIX
+        if os.path.isfile(sidecar_path):
+            # A ComfyLink sidecar (written by a download OR by a user-requested
+            # link, see the block above) says which model this is and where it
+            # came from. Any file, not only ComfyLink/. Additive — the entry
+            # shape is unchanged, MANIFEST_SCHEMA stays.
+            sidecar = read_sidecar(sidecar_path)
+            origin = origin_manifest_meta(sidecar) if sidecar else {}
+            if origin:
+                meta["origin"] = origin
         entries.append({
             "name": name,
             "size": st.st_size,

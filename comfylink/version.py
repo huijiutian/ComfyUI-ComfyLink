@@ -7,7 +7,7 @@ Registry reads pyproject; this constant feeds the runtime/panel).
 import subprocess
 from pathlib import Path
 
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 
 # CAPS —— 插件**自报的能力清单**,随 register 和每一拍心跳无条件上报(见
 # relay.RelayClient)。App 用它决定要不要放出对应的入口。
@@ -32,6 +32,16 @@ __version__ = "0.2.6"
 #              那句「版本号 >= X 就有这个功能是假命题」的现成证据:App 只能靠这个
 #              能力名放行,靠版本号会把一批注定静默出错的机器放进来。
 #
+#   "model_download" = 能从模型站(按 source 区分,首个是 Civitai)把模型文件下到本机 ComfyUI 的 models 目录
+#              (comfylink/downloads.py),即心跳响应里 `downloads_pending` 与
+#              `/v1/downloads/*` 那套领取/进度/回执所服务的那件事。App 用它决定要不要
+#              放出「下载到我的 ComfyUI」入口;中继创建下载时也查它(没有 ⇒ 409)。
+#
+#   "backend_tasks" = 能领取并执行通用「后端任务」(comfylink/tasks.py):心跳响应里
+#              `tasks_pending` + `/v1/backend-tasks/*` 那条领取/回执信箱。首批任务
+#              是「算一个模型文件的 SHA256」和「在模型旁写 provenance 旁车」,App 用
+#              它们做 LoRA 手动关联;中继创建任务时查它(没有 ⇒ 409 plugin_too_old)。
+#
 # ⛔ **刻意不带版本号**(不是 "models.v3"),也**不要**从 loras.MANIFEST_SCHEMA 派生:
 # caps 回答的是「支不支持这件事」。manifest schema 是插件↔App 之间**另一条**独立演进
 # 的线,把它编进能力名等于每抬一次 schema 就让所有老 App 失能一次。
@@ -39,7 +49,7 @@ __version__ = "0.2.6"
 # ⚠️ 中继每拍**无条件覆盖**这个字段(空也写空),用户从新插件回退到老插件时能力要
 # 立刻消失。所以插件这边也必须**无条件发**,不能写成「满足什么条件才带上」——
 # 那会让能力在 App 里闪断。
-__caps__ = ["models", "img2img", "shared_backend"]
+__caps__ = ["models", "img2img", "shared_backend", "model_download", "backend_tasks"]
 
 
 def _detect_commit() -> str:
